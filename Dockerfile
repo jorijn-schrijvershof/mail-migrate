@@ -10,7 +10,8 @@ FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af6
 
 # GHCR links the package to this repository through this label.
 LABEL org.opencontainers.image.source="https://github.com/jorijn-schrijvershof/mail-migrate" \
-      org.opencontainers.image.description="imapsync runner for mailmigrate (YAML-driven IMAP migrations)"
+      org.opencontainers.image.description="imapsync runner for mailmigrate (YAML-driven IMAP migrations)" \
+      org.opencontainers.image.licenses="MIT"
 
 # imapsync release tag + sha256 of the `imapsync` script at that tag.
 ARG IMAPSYNC_VERSION=2.314
