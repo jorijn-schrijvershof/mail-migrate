@@ -20,7 +20,7 @@ Contents: [How it works](#how-it-works) · [Install on TrueNAS SCALE](#install-o
 [Commands](#commands) · [The migration file](#the-migration-file) · [Runbook](#runbook) ·
 [Gmail](#gmail-and-google-workspace) · [Status and logs](#status-and-logs) ·
 [Troubleshooting](#troubleshooting) · [Threat model](#threat-model) · [Updating](#updating) ·
-[Development](#development)
+[Development](#development) · [License](#license)
 
 ## How it works
 
@@ -347,3 +347,9 @@ Layout:
 | `.github/workflows/build.yml` | shellcheck → build + e2e on amd64 and arm64 → push to GHCR |
 | `test/` | e2e suite |
 | `skill/SKILL.md` | Claude skill: draft the YAML for a new migration |
+
+## License
+
+[MIT](LICENSE) for the files in this repository. The container image also contains third-party
+software under its own license: [imapsync](https://imapsync.lamiral.info/) (NOLIMIT license),
+[yq](https://github.com/mikefarah/yq) (MIT), and Debian packages (various free licenses).
