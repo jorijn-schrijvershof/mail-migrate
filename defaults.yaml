@@ -1,0 +1,15 @@
+# Global defaults, deep-merged UNDER every migration file:
+#   defaults.yaml  <  migration `defaults:`  <  per-mailbox values
+# Maps merge key by key; lists (exclude, extra_args) are replaced, not appended.
+# Only the `defaults:` key is allowed here. No secrets in this file.
+defaults:
+  destination:
+    host: server.example.tld      # TODO: your cPanel/Dovecot host
+    port: 993
+    security: ssl
+    tls_verify: true
+  options:
+    parallel: 2
+    exclude: ["^Spam$", "^Junk$"]
+  delta:
+    maxage_days: 14

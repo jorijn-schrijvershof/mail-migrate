@@ -1,0 +1,39 @@
+# One file per migration: migrations/<name>/<name>.yaml
+# Validate with: ./mailmigrate check migrations/<name>/<name>.yaml
+#
+# Precedence (later wins): defaults.yaml < `defaults:` below < per-mailbox values.
+# Maps merge key by key; lists (exclude, extra_args) are REPLACED, not appended.
+# Unknown keys are an error. Passwords never go here: use `./mailmigrate secrets`.
+
+version: 1                      # required, must be 1
+name: klant-x                   # required: [a-z0-9-], must equal the file and directory name
+note: "Mail from Strato to my hosting, cutover planned 2026-12-15"   # optional, free text
+
+defaults:
+  source:
+    host: imap.strato.de        # required here, in defaults.yaml, or per mailbox
+    port: 993                   # optional: defaults to 993 for ssl, 143 otherwise
+    security: ssl               # ssl | starttls | none (default ssl)
+    tls_verify: true            # verify the server certificate + hostname (default true)
+    preset: auto                # auto | gmail | generic; auto = gmail for imap.gmail.com/googlemail.com
+  destination:                  # usually inherited from defaults.yaml
+    host: server.example.tld
+    port: 993
+    security: ssl
+    tls_verify: true
+  options:
+    parallel: 2                 # mailboxes synced at the same time (only allowed here, not per mailbox)
+    exclude: ["^Spam$", "^Junk$"]   # imapsync --exclude regexes, matched against SOURCE folder names
+    folder_map: {}              # "source folder": "destination folder" (--f1f2, full names;
+                                #   on cPanel the destination needs the INBOX. prefix, e.g. "INBOX.Archief")
+    extra_args: []              # escape hatch, passed verbatim to imapsync, one argument per item
+  delta:
+    maxage_days: 14             # delta runs only look at messages younger than this (--maxage)
+
+mailboxes:                      # required, at least one
+  - source_user: info@klant.nl
+    dest_user: info@klant.nl    # optional, defaults to source_user
+  - source_user: jan@klant.nl
+    options:
+      # Replaces the list above, so repeat what you still want excluded.
+      exclude: ["^Spam$", "^Junk$", "^Archief/2009"]

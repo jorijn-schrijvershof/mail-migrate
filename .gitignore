@@ -1,0 +1,7 @@
+# Real migrations hold client data (logs, state, encrypted secrets): never commit.
+migrations/
+*.migration.yaml
+!example.migration.yaml
+*.secrets.gpg
+# e2e test scratch space (test/run.sh)
+test/.work/
