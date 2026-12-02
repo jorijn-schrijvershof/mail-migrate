@@ -87,18 +87,28 @@ RUN curl -fsSL -o /usr/local/bin/imapsync \
 RUN useradd --system --uid 10001 --user-group --home-dir /nonexistent --shell /usr/sbin/nologin mailmigrate
 USER mailmigrate:mailmigrate
 
-# Same self-test upstream runs at build time (minus --testslive, which needs
-# imapsync's public test server). HOME points at a throwaway dir because
-# imapsync writes its tmpdir there; the dir is removed in the same layer.
-RUN export HOME=/tmp/imapsync-tests \
- && mkdir -p "$HOME" \
- && cd "$HOME" \
- && imapsync --tests > tests.log 2>&1 || { tail -n 60 tests.log; exit 1; } \
- && tail -n 3 tests.log \
- && imapsync --version \
- && yq --version \
- && gpg --version | head -n 1 \
- && rm -rf "$HOME"
+# Same self-test upstream runs at build time (minus --testslive), ~2200 unit
+# tests. Some test groups connect to imapsync's public test servers
+# (test1.lamiral.info, test1ipv6.lamiral.info, imap.gmail.com) or resolve DNS;
+# they fail wherever that server is down or there is no IPv6 (GitHub's build
+# sandboxes), which says nothing about this image. So failures in exactly those
+# groups are reported but tolerated; any other failure breaks the build.
+# The list is specific to the pinned imapsync version: review it when bumping.
+# The exit code alone is not used: imapsync also reports failure when the
+# number of tests run differs from its plan (2.314 runs 2191, plans 2189).
+ARG IMAPSYNC_NETWORK_TESTS="not_long_imapsync_version_public|reconnect_12_if_needed|reconnect_if_needed|resolv|sslcheck|tests_compress|tests_compress_ssl|tests_compress_starttls|tests_login_imap_notls_nossl|tests_login_imap_oauth|tests_login_imap_ssl_993|tests_login_imap_starttls|tests_mailimapclient_connect|tests_probe_imapssl"
+RUN export HOME=/tmp/imapsync-tests; mkdir -p "$HOME"; cd "$HOME"; \
+    imapsync --tests > tests.log 2>&1 || true; \
+    summary=$(grep -E '^Summary of tests' tests.log || true); \
+    failed=$(sed -n '/^List of failed tests:/,$p' tests.log | grep -E '^nb [0-9]+ - ' || true); \
+    unexpected=$(printf '%s\n' "$failed" | grep -E '^nb ' | grep -vE "^nb [0-9]+ - (${IMAPSYNC_NETWORK_TESTS}):" || true); \
+    run=$(grep -oE '^ok [0-9]+|^not ok [0-9]+' tests.log | wc -l); \
+    echo "imapsync self-test: ${run} tests run. ${summary:-no failures}"; \
+    if [[ -n $failed ]]; then printf 'tolerated (network) failures:\n%s\n' "$failed"; fi; \
+    if [[ -n $unexpected ]]; then printf 'UNEXPECTED imapsync self-test failures:\n%s\n' "$unexpected" >&2; exit 1; fi; \
+    if ((run < 2000)); then tail -n 60 tests.log; echo "imapsync self-test did not run completely" >&2; exit 1; fi; \
+    imapsync --version; yq --version; gpg --version | head -n 1; \
+    rm -rf "$HOME"
 
 COPY --chown=root:root --chmod=0755 runner/runner.sh /app/runner.sh
 # No --chmod here: BuildKit would apply it to the directory as well and drop
