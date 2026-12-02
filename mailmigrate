@@ -1,0 +1,301 @@
+#!/usr/bin/env bash
+# mailmigrate: host launcher. Needs only bash, coreutils and docker; all real
+# work (YAML, gpg, imapsync) happens in the runner image.
+#
+#   ./mailmigrate secrets <file> [--reset <user>]...
+#   ./mailmigrate check   <file>
+#   ./mailmigrate initial <file> [--mailbox <user>]... [--only-failed] [--dry]
+#   ./mailmigrate delta   <file> [--mailbox <user>]... [--only-failed] [--dry]
+#   ./mailmigrate status  <file>
+#   ./mailmigrate logs    <file> [<mailbox>]
+#   ./mailmigrate stop    <file>
+#   ./mailmigrate purge   <file>
+#
+# <file> is migrations/<name>/<name>.yaml; the directory next to it holds the
+# encrypted secrets, logs/ and state/.
+set -euo pipefail
+shopt -s nullglob  # an unmatched glob expands to nothing, not to itself
+
+# --- configuration -------------------------------------------------------------
+# One pinned image. Initial and delta of a migration must use the same image;
+# the runner records the image id and warns when it changes. See README
+# "Updating".
+DEFAULT_IMAGE="ghcr.io/jorijn-schrijvershof/mail-migrate:1.0"
+IMAGE=${MAILMIGRATE_IMAGE:-$DEFAULT_IMAGE}
+# "sudo docker" by default; DOCKER=docker ./mailmigrate ... where you may run docker directly.
+DOCKER=${DOCKER:-sudo docker}
+# Test hook: the docker network the runner joins (the test IMAP servers live on one).
+NETWORK=${MAILMIGRATE_NETWORK:-}
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+DEFAULTS=${MAILMIGRATE_DEFAULTS:-$SCRIPT_DIR/defaults.yaml}
+# How long `stop` lets imapsync exit cleanly before docker kills it.
+STOP_TIMEOUT=30
+# -------------------------------------------------------------------------------
+
+# ${a[@]+"${a[@]}"} below expands a possibly-empty array: bash < 4.4 (macOS
+# /bin/bash is 3.2) treats "${a[@]}" of an empty array as unbound under set -u.
+read -r -a DOCKER_CMD <<<"$DOCKER"
+docker_() { "${DOCKER_CMD[@]}" "$@"; }
+
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  exit "${1:-0}"
+}
+
+NAME="" DIR="" FILE=""
+
+# Resolves <file> to an absolute directory and the migration name. The name
+# comes from the file name because the host has no YAML parser; the runner
+# checks that it matches `name:` inside the file.
+resolve_file() {
+  local f=${1:-}
+  [[ -n $f ]] || die "missing <file> (migrations/<name>/<name>.yaml)"
+  [[ -f $f ]] || die "$f: no such file"
+  [[ $f == *.yaml ]] || die "$f: expected a .yaml file"
+  NAME=$(basename "$f" .yaml)
+  DIR=$(cd "$(dirname "$f")" && pwd -P)
+  FILE="$DIR/$NAME.yaml"
+  [[ $NAME =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || die "migration name '$NAME' must match [a-z0-9-] (max 40)"
+  [[ $(basename "$DIR") == "$NAME" ]] || die "expected the file at <dir>/$NAME/$NAME.yaml (one directory per migration)"
+}
+
+container_name() { printf 'mailmigrate-%s-%s' "$NAME" "$1"; }
+
+# Prints "initial" and/or "delta" for sync containers of this migration that exist.
+running_phases() {
+  local n p
+  while IFS= read -r n; do
+    for p in initial delta; do
+      if [[ $n == "$(container_name "$p")" ]]; then printf '%s\n' "$p"; fi
+    done
+  done < <(docker_ ps --format '{{.Names}}')
+}
+
+image_id() {
+  docker_ image inspect --format '{{.Id}}' "$IMAGE" 2>/dev/null ||
+    die "image $IMAGE is not available locally; run: $DOCKER pull $IMAGE"
+}
+
+# Common `docker run` arguments. The container gets no secrets here: no env
+# var or argument below ever holds a password or the passphrase.
+RUN_ARGS=()
+build_run_args() {
+  local uid gid id
+  uid=$(id -u) gid=$(id -g)
+  id=$(image_id)
+  RUN_ARGS=(
+    --init                                     # forwards `docker stop` (SIGTERM) to the runner
+    --user "$uid:$gid"                         # files in the migration directory belong to the operator
+    --read-only
+    # Passfiles, the passphrase FIFO and gpg's home live here: RAM only, gone with the container.
+    --tmpfs "/run/mm:rw,noexec,nosuid,nodev,size=64m,mode=0700,uid=$uid,gid=$gid"
+    --cap-drop ALL
+    --security-opt no-new-privileges
+    --volume "$DIR:/migration"
+    --volume "$FILE:/migration/$NAME.yaml:ro"
+    --env "MAILMIGRATE_IMAGE=$IMAGE"
+    --env "MAILMIGRATE_IMAGE_ID=$id"
+  )
+  [[ -f $DEFAULTS ]] && RUN_ARGS+=(--volume "$DEFAULTS:/etc/mailmigrate/defaults.yaml:ro")
+  [[ -n $NETWORK ]] && RUN_ARGS+=(--network "$NETWORK")
+  return 0
+}
+
+# -it when we have a terminal (hidden prompts in the container), -i otherwise
+# (the test suite pipes input).
+tty_flags() { if [[ -t 0 && -t 1 ]]; then echo -it; else echo -i; fi; }
+
+# --- commands --------------------------------------------------------------------
+
+cmd_secrets() {
+  local -a opts=()
+  while (($#)); do
+    case "$1" in
+      --reset) opts+=(--reset "${2:?--reset needs a user}"); shift 2 ;;
+      *) die "secrets: unknown option $1" ;;
+    esac
+  done
+  build_run_args
+  docker_ run --rm "$(tty_flags)" --name "$(container_name secrets)" "${RUN_ARGS[@]}" \
+    "$IMAGE" secrets "$NAME" ${opts[@]+"${opts[@]}"}
+}
+
+cmd_check() {
+  (($# == 0)) || die "check: unexpected argument $1"
+  build_run_args
+  docker_ run --rm "$(tty_flags)" --name "$(container_name check)" "${RUN_ARGS[@]}" \
+    "$IMAGE" check "$NAME"
+}
+
+cmd_sync() {
+  local phase=$1
+  shift
+  local -a opts=()
+  while (($#)); do
+    case "$1" in
+      --mailbox) opts+=(--mailbox "${2:?--mailbox needs a user}"); shift 2 ;;
+      --only-failed | --dry) opts+=("$1"); shift ;;
+      *) die "$phase: unknown option $1" ;;
+    esac
+  done
+
+  # The container name is the lock for this phase. Initial and delta of one
+  # migration must not overlap either: two imapsync processes writing to the
+  # same mailbox can create duplicates.
+  local c p
+  c=$(container_name "$phase")
+  while IFS= read -r p; do
+    [[ -n $p ]] && die "$(container_name "$p") is still running; wait for it or: ./mailmigrate stop $FILE"
+  done < <(running_phases)
+  if docker_ container inspect "$c" >/dev/null 2>&1; then
+    die "container $c exists but is not running; remove it with: $DOCKER rm $c"
+  fi
+
+  build_run_args
+  # Foreground validation first, so a YAML mistake does not cost a passphrase
+  # prompt; it also warns when the image differs from earlier runs.
+  docker_ run --rm "${RUN_ARGS[@]}" "$IMAGE" validate "$NAME" --phase "$phase" ${opts[@]+"${opts[@]}"}
+
+  local passphrase=""
+  if [[ -t 0 ]]; then
+    IFS= read -r -s -p "Passphrase for $NAME: " passphrase
+    printf '\n' >&2
+  else
+    IFS= read -r passphrase || true
+  fi
+  [[ -n $passphrase ]] || die "empty passphrase"
+
+  docker_ run -d --rm --name "$c" "${RUN_ARGS[@]}" "$IMAGE" run "$NAME" "$phase" ${opts[@]+"${opts[@]}"} >/dev/null
+
+  # Hand the passphrase over through stdin of `docker exec` (see runner.sh,
+  # "passphrase hand-off"): never in argv, env, docker inspect or a file.
+  # printf is a bash builtin, so the passphrase is not in any process's argv.
+  local rc=0
+  printf '%s\n' "$passphrase" | docker_ exec -i "$c" /app/runner.sh receive-passphrase || rc=$?
+  passphrase=""
+  if ((rc != 0)); then
+    printf 'The run did not start. Runner output: %s/logs/%s/runner.log\n' "$DIR" \
+      "$phase$([[ " ${opts[*]:-} " == *" --dry "* ]] && echo -dry)" >&2
+    exit 1
+  fi
+  cat <<EOF
+Started $c (detached; it keeps running when you log out).
+  follow:  ./mailmigrate logs $FILE
+  status:  ./mailmigrate status $FILE
+  stop:    ./mailmigrate stop $FILE
+EOF
+}
+
+cmd_status() {
+  (($# == 0)) || die "status: unexpected argument $1"
+  local -a running=()
+  local p
+  while IFS= read -r p; do [[ -n $p ]] && running+=(--running "$p"); done < <(running_phases)
+  build_run_args
+  docker_ run --rm "${RUN_ARGS[@]}" "$IMAGE" status "$NAME" ${running[@]+"${running[@]}"}
+  ((${#running[@]} == 0)) || printf 'Running now: %s\n' "$(running_phases | tr '\n' ' ')"
+}
+
+# Prints the most recently modified of the given files (glob results), if any.
+newest() {
+  local f best=""
+  for f in "$@"; do
+    [[ -f $f ]] || continue
+    [[ -z $best || $f -nt $best ]] && best=$f
+  done
+  printf '%s' "$best"
+}
+
+cmd_logs() {
+  local mailbox=${1:-} p
+  p=$(running_phases | head -n 1)
+  if [[ -z $mailbox ]]; then
+    if [[ -n $p ]]; then
+      exec "${DOCKER_CMD[@]}" logs -f "$(container_name "$p")"
+    fi
+    local latest
+    latest=$(newest "$DIR"/logs/*/runner.log)
+    [[ -n $latest ]] || die "no runs yet"
+    printf '(no run active; last 50 lines of %s)\n' "$latest"
+    tail -n 50 "$latest"
+    return
+  fi
+  [[ $mailbox =~ ^[A-Za-z0-9][A-Za-z0-9._%+=@-]*$ ]] || die "invalid mailbox name"
+  local log
+  log=$(newest "$DIR"/logs/*/"$mailbox.log")
+  [[ -n $log ]] || die "no log for $mailbox yet (logs/<phase>/$mailbox.log)"
+  if [[ -n $p ]]; then
+    printf '(following %s; Ctrl-C stops following, not the run)\n' "$log"
+    exec tail -n 50 -F "$log"
+  fi
+  printf '(no run active; last 50 lines of %s)\n' "$log"
+  tail -n 50 "$log"
+}
+
+cmd_stop() {
+  local p stopped=0
+  while IFS= read -r p; do
+    [[ -n $p ]] || continue
+    printf 'Stopping %s (imapsync gets %ss to exit cleanly)...\n' "$(container_name "$p")" "$STOP_TIMEOUT"
+    docker_ stop -t "$STOP_TIMEOUT" "$(container_name "$p")" >/dev/null
+    stopped=1
+  done < <(running_phases)
+  ((stopped)) || { printf 'Nothing running for %s.\n' "$NAME"; return 0; }
+  printf 'Stopped. Resume with: ./mailmigrate <phase> %s --only-failed\n' "$FILE"
+}
+
+cmd_purge() {
+  local p
+  p=$(running_phases | head -n 1)
+  [[ -z $p ]] || die "$(container_name "$p") is running; stop it first"
+  printf 'This permanently deletes, for migration %s:\n' "$NAME"
+  printf '  %s\n' "$FILE"
+  [[ -e $DIR/$NAME.secrets.gpg ]] && printf '  %s\n' "$DIR/$NAME.secrets.gpg"
+  [[ -e $DIR/logs ]] && printf '  %s/ (all logs)\n' "$DIR/logs"
+  [[ -e $DIR/state ]] && printf '  %s/ (all state)\n' "$DIR/state"
+  printf '  leftover mailmigrate-%s-* containers\n' "$NAME"
+  local answer=""
+  if [[ -t 0 ]]; then
+    read -r -p "Type the migration name to confirm: " answer
+  else
+    IFS= read -r answer || true
+  fi
+  [[ $answer == "$NAME" ]] || die "not confirmed; nothing deleted"
+
+  local c
+  while IFS= read -r c; do
+    [[ $c == "mailmigrate-$NAME-"* ]] && docker_ rm -f "$c" >/dev/null
+  done < <(docker_ ps -a --format '{{.Names}}')
+  rm -rf -- "$DIR/logs" "$DIR/state"
+  rm -f -- "$DIR/$NAME.secrets.gpg" "$DIR/$NAME.secrets.gpg.tmp" "$FILE"
+  if rmdir -- "$DIR" 2>/dev/null; then
+    printf 'Purged %s.\n' "$NAME"
+  else
+    printf 'Purged %s; %s still contains files mailmigrate did not create:\n' "$NAME" "$DIR"
+    ls -la -- "$DIR"
+  fi
+}
+
+main() {
+  local cmd=${1:-}
+  case "$cmd" in
+    -h | --help | help | "") usage 0 ;;
+  esac
+  shift
+  resolve_file "${1:-}"
+  shift
+  case "$cmd" in
+    secrets) cmd_secrets "$@" ;;
+    check) cmd_check "$@" ;;
+    initial | delta) cmd_sync "$cmd" "$@" ;;
+    status) cmd_status "$@" ;;
+    logs) cmd_logs "$@" ;;
+    stop) cmd_stop "$@" ;;
+    purge) cmd_purge "$@" ;;
+    *) usage 1 ;;
+  esac
+}
+
+main "$@"

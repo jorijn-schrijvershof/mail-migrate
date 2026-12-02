@@ -1,0 +1,62 @@
+# imapsync arguments for a Gmail / Google Workspace SOURCE -> non-Gmail destination.
+#
+# Format: one option per line. The first space separates the option from its
+# value; the rest of the line is the value, verbatim (no shell quoting).
+# '#' starts a comment line. Blank lines are ignored.
+#
+# Why not imapsync's own --gmail1? In imapsync 2.314 --gmail1 also adds
+# --folderlast with the ENGLISH folder names ("[Gmail]/All Mail", ...).
+# Gmail localizes those names to the account's UI language ("[Gmail]/Alle
+# berichten" for Dutch). Then All Mail is no longer synced last, and with
+# --skipcrossduplicates the label folders and Sent end up (partly) empty
+# because everything was already copied into All Mail. The test suite has a
+# Dutch-language fake Gmail account that shows this.
+#
+# So this file spells out --gmail1's options explicitly (values from imapsync
+# 2.314, sub gmail1, and https://imapsync.lamiral.info/FAQ.d/FAQ.Gmail.txt).
+# The runner adds the folder ordering at run time from the folders'
+# special-use flags (RFC 6154), which do not depend on the UI language:
+#   --folderfirst INBOX
+#   --folderfirst <the \Sent folder>        so sent mail stays in Sent
+#   --folderlast  <the \All folder>         only messages without any label land here
+#   --exclude     <the \Junk folder>        spam is not migrated
+#   --exclude     <the \Flagged folder>     "Starred": the star is kept as \Flagged on the message
+#   --exclude     <the \Important folder>   Gmail-only concept, no destination equivalent
+#   --exclude     any other [Gmail]/ child without a special-use flag (e.g. Chats,
+#                 which the FAQ says cannot be transferred correctly)
+
+# Gmail limits IMAP downloads to ~2500 MB/day and throttles or disconnects
+# ("BYE Session expired") when exceeded. These are imapsync's empirical values
+# that work in practice: no throttling for the first 3 GB, 300 kB/s after that.
+--maxbytespersecond 300000
+--maxbytesafter 3000000000
+# Never sleep more than 2 s between two messages because of the throttle above.
+--maxsleep 2
+
+# Map Sent/Drafts/Trash/... by special-use flags, on both sides, whatever
+# their (localized) names are.
+--automap
+
+# Gmail shows one message in every label folder plus All Mail. Copy each
+# message only once: into the first folder it is synced in (see ordering above).
+--skipcrossduplicates
+
+# Gmail adds X-Gmail-Received to every message it stores, so it identifies
+# messages reliably; Message-Id is the fallback (FAQ: "for safety").
+--useheader X-Gmail-Received
+--useheader Message-Id
+
+# Drop the "[Gmail]/" (or older "[Google Mail]/") parent on the destination:
+# "[Gmail]/Alle berichten" becomes "Alle berichten" (INBOX.Alle berichten on cPanel).
+# Applied after imapsync's prefix/separator translation, hence the "." wildcard.
+--regextrans2 s,\[Gmail\].,,
+--regextrans2 s,\[Google Mail\].,,
+
+# The "[Gmail]" parent itself is \Noselect; selecting it only produces a
+# "Could not examine" error (FAQ).
+--exclude ^\[Gmail\]$
+--exclude ^\[Google Mail\]$
+
+# Messages without Message-Id (some drafts) would otherwise be skipped as
+# "void (noheader)"; this adds "Message-Id: <uid>@imapsync" to them.
+--addheader

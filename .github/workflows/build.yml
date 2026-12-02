@@ -1,0 +1,195 @@
+# shellcheck -> build + e2e test (amd64 and arm64, native runners) -> push to GHCR.
+#
+# PRs only build and test. Pushes to main and v* tags also publish. The weekly
+# run rebuilds main and the newest release on fresh Debian packages and moves
+# only the moving tags (main, 1.2, latest); see .github/image-tags.sh.
+#
+# Every action is pinned to a commit SHA (tag in the comment) so a moved or
+# compromised tag cannot change what runs with packages: write.
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  schedule:
+    - cron: "17 4 * * 1" # Mondays 04:17 UTC
+
+# Nothing by default; each job asks for what it needs.
+permissions: {}
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  plan:
+    # Which refs to build: the event's ref, or on the weekly run main plus the
+    # newest release tag.
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      refs: ${{ steps.plan.outputs.refs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: plan
+        run: |
+          set -euo pipefail
+          entry() {
+            # Refs end up in JSON and artifact names: allow only plain names.
+            [[ $1 =~ ^refs/(heads|tags|pull)/[A-Za-z0-9._/-]+$ ]] || { echo "unexpected ref: $1" >&2; exit 1; }
+            printf '{"ref":"%s","slug":"%s"}' "$1" "$(printf '%s' "${1#refs/*/}" | tr -c 'A-Za-z0-9._-' '-')"
+          }
+          if [[ $GITHUB_EVENT_NAME == schedule ]]; then
+            refs="[$(entry refs/heads/main)"
+            latest=$(git tag -l 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)
+            [[ -z $latest ]] || refs+=",$(entry "refs/tags/$latest")"
+            refs+="]"
+          else
+            refs="[$(entry "$GITHUB_REF")]"
+          fi
+          echo "refs=$refs" | tee -a "$GITHUB_OUTPUT"
+
+  shellcheck:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # ShellCheck ships with the runner image.
+      - run: |
+          shellcheck --version
+          shellcheck mailmigrate runner/runner.sh test/run.sh .github/image-tags.sh
+
+  test:
+    needs: [plan, shellcheck]
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.plan.outputs.refs) }}
+        arch: [amd64, arm64]
+    # Native runners per architecture: no QEMU, and the e2e test runs on the
+    # same CPU architecture as the image it tests.
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.target.ref }}
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          tags: mailmigrate:test
+          # The run id busts the apt layer once per run, so every build gets
+          # current Debian security updates. The push job reuses this cache
+          # (same run id), so it publishes the layers tested here.
+          build-args: APT_REFRESH=${{ github.run_id }}
+          cache-from: type=gha,scope=${{ matrix.arch }}-${{ matrix.target.slug }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}-${{ matrix.target.slug }}
+      - name: End-to-end test
+        run: MAILMIGRATE_IMAGE=mailmigrate:test test/run.sh
+      - name: Upload test work dir on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-${{ matrix.arch }}-${{ matrix.target.slug }}
+          # Throwaway test passwords only; nothing real ever runs in CI.
+          path: test/.work/
+          retention-days: 7
+          include-hidden-files: true
+
+  push:
+    if: github.event_name != 'pull_request'
+    needs: [plan, test]
+    strategy:
+      matrix:
+        target: ${{ fromJSON(needs.plan.outputs.refs) }}
+        arch: [amd64, arm64]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.target.ref }}
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # Pushed by digest only; the merge job attaches the tags to a
+      # multi-arch index once both architectures are up.
+      - name: Build (from the test job's cache) and push by digest
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          build-args: APT_REFRESH=${{ github.run_id }}
+          cache-from: type=gha,scope=${{ matrix.arch }}-${{ matrix.target.slug }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+      - name: Save digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: mkdir -p digests && touch "digests/${DIGEST#sha256:}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-${{ matrix.target.slug }}-${{ matrix.arch }}
+          path: digests/*
+          retention-days: 1
+
+  merge:
+    needs: [plan, push]
+    strategy:
+      matrix:
+        target: ${{ fromJSON(needs.plan.outputs.refs) }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.target.ref }}
+          fetch-depth: 0 # image-tags.sh compares against all release tags
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-${{ matrix.target.slug }}-*
+          path: digests
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create the multi-arch index and tag it
+        env:
+          REF: ${{ matrix.target.ref }}
+        run: |
+          set -euo pipefail
+          mapfile -t tags < <(.github/image-tags.sh "$REF" "$GITHUB_EVENT_NAME")
+          digests=(digests/*)
+          ((${#digests[@]} == 2)) || { echo "expected 2 digests (amd64, arm64), got ${#digests[@]}" >&2; exit 1; }
+          args=()
+          for t in "${tags[@]}"; do args+=(-t "$IMAGE:$t"); done
+          for d in "${digests[@]}"; do args+=("$IMAGE@sha256:${d#digests/}"); done
+          docker buildx imagetools create "${args[@]}"
+          docker buildx imagetools inspect "$IMAGE:${tags[0]}"

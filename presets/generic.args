@@ -1,0 +1,23 @@
+# imapsync arguments for a generic IMAP source -> cPanel/Dovecot destination.
+#
+# Format: one option per line. The first space separates the option from its
+# value; the rest of the line is the value, verbatim (no shell quoting).
+# '#' starts a comment line. Blank lines are ignored.
+#
+# Not needed here because imapsync does it by default:
+# - Destination prefix/separator: read from the server's NAMESPACE, so
+#   "Archief/Offertes 2024" becomes "INBOX.Archief.Offertes 2024" on cPanel.
+#   A "." inside a source folder name becomes "_" (--fixslash2, default on).
+# - Flags (read/unread, flagged, ...) are synced and resynced every run.
+
+# Map Sent/Drafts/Trash/Junk/Archive to the destination's own folders. Uses
+# RFC 6154 special-use flags where the servers advertise them, otherwise
+# imapsync's list of well-known names ("Sent Items", "Verzonden items", ...).
+# Without it a source "Sent Items" would become a second sent folder next to
+# cPanel's INBOX.Sent. `check` shows what was detected.
+--automap
+
+# Messages without Message-Id/Received headers (typically drafts, sometimes
+# sent mail) cannot be identified and would be skipped as "void (noheader)",
+# and copied again on every run. This adds "Message-Id: <uid>@imapsync".
+--addheader
