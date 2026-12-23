@@ -223,13 +223,19 @@ cmd_logs() {
     return
   fi
   [[ $mailbox =~ ^[A-Za-z0-9][A-Za-z0-9._%+=@-]*$ ]] || die "invalid mailbox name"
-  local log
-  log=$(newest "$DIR"/logs/*/"$mailbox.log")
-  [[ -n $log ]] || die "no log for $mailbox yet (logs/<phase>/$mailbox.log)"
+  local log args
   if [[ -n $p ]]; then
+    # A queued mailbox may only have logs from older phases. Follow the
+    # current phase from the start; tail -F retries until the file appears.
+    args=$(docker_ inspect --format '{{range .Config.Cmd}}{{println .}}{{end}}' "$(container_name "$p")") ||
+      die "could not inspect the active run; retry logs"
+    if grep -Fxq -- '--dry' <<<"$args"; then p="$p-dry"; fi
+    log="$DIR/logs/$p/$mailbox.log"
     printf '(following %s; Ctrl-C stops following, not the run)\n' "$log"
     exec tail -n 50 -F "$log"
   fi
+  log=$(newest "$DIR"/logs/*/"$mailbox.log")
+  [[ -n $log ]] || die "no log for $mailbox yet (logs/<phase>/$mailbox.log)"
   printf '(no run active; last 50 lines of %s)\n' "$log"
   tail -n 50 "$log"
 }
